@@ -54,6 +54,7 @@ def _set_session_cookie(response: Response, token: str) -> None:
         max_age=SESSION_TTL_SECONDS,
         httponly=True,
         samesite="lax",
+        secure=False,
     )
 
 

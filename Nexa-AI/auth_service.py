@@ -20,6 +20,7 @@ DB_PATH = Path(os.getenv("AUTH_DB_PATH", str(BASE_DIR / "nexa_users.db")))
 AUTH_SECRET = (os.getenv("AUTH_SECRET") or os.getenv("GEMINI_API_KEY") or "nexa-ai-dev-secret").encode("utf-8")
 SESSION_COOKIE_NAME = "nexa_session"
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
+DB_TIMEOUT_SECONDS = 10
 
 
 class SignupRequest(BaseModel):
@@ -50,8 +51,12 @@ class AuthError(Exception):
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    # A web app may receive sign-ups concurrently.  Give SQLite time to wait for
+    # a short write lock instead of failing an otherwise valid account request.
+    conn = sqlite3.connect(DB_PATH, timeout=DB_TIMEOUT_SECONDS)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 10000")
+    conn.execute("PRAGMA journal_mode = WAL")
     return conn
 
 
@@ -156,6 +161,11 @@ def signup_user(req: SignupRequest) -> dict[str, Any]:
             row = conn.execute("SELECT * FROM users WHERE id = ?", (cursor.lastrowid,)).fetchone()
     except sqlite3.IntegrityError as exc:
         raise AuthError("An account with this email already exists. Try signing in instead.", status_code=409) from exc
+    except sqlite3.OperationalError as exc:
+        raise AuthError(
+            "Account storage is temporarily busy. Please try creating your account again.",
+            status_code=503,
+        ) from exc
 
     assert row is not None
     return _row_to_user(row)
