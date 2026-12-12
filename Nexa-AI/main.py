@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from queue import Empty, Queue
 from pathlib import Path
+from threading import Thread
 from typing import Any, Iterator
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -175,37 +177,57 @@ def chat_stream(request: ChatRequest, raw_request: Request) -> StreamingResponse
     client_ip = _extract_client_ip(raw_request)
 
     def event_stream() -> Iterator[str]:
-        try:
-            for item in stream_chat_events(request, client_ip=client_ip):
+        # Gemini can take a while before its first token (especially when a live
+        # tool is used).  Send SSE comments while it is working so load balancers
+        # and hosting platforms do not close an otherwise healthy idle stream.
+        event_queue: Queue[dict[str, Any] | object] = Queue()
+        finished = object()
+
+        def produce_events() -> None:
+            try:
+                for item in stream_chat_events(request, client_ip=client_ip):
+                    event_queue.put(item)
+            except LLMServiceError as error:
+                event_queue.put(
+                    {
+                        "event": "error",
+                        "code": error.code,
+                        "message": error.message,
+                        "retryable": error.retryable,
+                    }
+                )
+            except Exception as error:
+                mapped = map_gemini_error(error)
+                event_queue.put(
+                    {
+                        "event": "error",
+                        "code": mapped.code,
+                        "message": mapped.message,
+                        "retryable": mapped.retryable,
+                    }
+                )
+            finally:
+                event_queue.put(finished)
+
+        Thread(target=produce_events, name="gemini-sse", daemon=True).start()
+        while True:
+            try:
+                item = event_queue.get(timeout=15)
+            except Empty:
+                yield ": keep-alive\n\n"
+                continue
+
+            if item is finished:
+                return
+            if isinstance(item, dict):
                 event_name = item.get("event", "message")
                 yield _format_sse(event_name, item)
-        except LLMServiceError as error:
-            yield _format_sse(
-                "error",
-                {
-                    "event": "error",
-                    "code": error.code,
-                    "message": error.message,
-                    "retryable": error.retryable,
-                },
-            )
-        except Exception as error:
-            mapped = map_gemini_error(error)
-            yield _format_sse(
-                "error",
-                {
-                    "event": "error",
-                    "code": mapped.code,
-                    "message": mapped.message,
-                    "retryable": mapped.retryable,
-                },
-            )
 
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },

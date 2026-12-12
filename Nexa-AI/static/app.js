@@ -365,6 +365,18 @@ function escapeHtml(text) {
     .replaceAll("'", '&#39;');
 }
 
+function getApiErrorMessage(payload, fallback) {
+  if (typeof payload?.detail === 'string') return payload.detail;
+  if (typeof payload?.message === 'string') return payload.message;
+  if (Array.isArray(payload?.detail)) {
+    const first = payload.detail[0] || {};
+    const field = Array.isArray(first.loc) ? first.loc.at(-1) : '';
+    const message = first.msg || 'Invalid input.';
+    return field ? `${String(field).replaceAll('_', ' ')}: ${message}` : message;
+  }
+  return fallback;
+}
+
 function formatInlineMarkdown(text) {
   let out = escapeHtml(text);
   out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
@@ -758,6 +770,18 @@ function startNewChat() {
   el.prompt.focus();
 }
 
+function openFreshAuthenticatedChat() {
+  const fresh = createChatObject();
+  state.chats = [fresh];
+  state.activeChatId = fresh.id;
+  state.sessionTokens = 0;
+  state.sessionCostUsd = 0;
+  renderConversation();
+  renderChatList();
+  updateUsageUI();
+  saveState();
+}
+
 function clearCurrentChat() {
   if (state.abortController) return;
   const current = getActiveChat();
@@ -790,6 +814,12 @@ function setStreamingUI(isStreaming) {
   }
 }
 
+const STREAM_RECONNECT_ATTEMPTS = 2;
+
+function waitForStreamReconnect(attempt) {
+  return new Promise((resolve) => window.setTimeout(resolve, 700 * (2 ** attempt)));
+}
+
 async function sendConversationTurn(activeChat) {
   const assistantUi = createMessageElement({ role: 'assistant', content: '' }, true);
   const controller = new AbortController();
@@ -819,38 +849,44 @@ async function sendConversationTurn(activeChat) {
     budget_limit_usd: Number(el.budgetLimit.value),
   };
 
-  try {
-    const response = await fetch('/api/chat/stream', {
+  for (let attempt = 0; attempt <= STREAM_RECONNECT_ATTEMPTS; attempt += 1) {
+    let receivedText = false;
+    let shouldReconnect = false;
+    try {
+      const response = await fetch('/api/chat/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(requestBody),
       signal: controller.signal,
-    });
+      });
 
-    if (!response.ok || !response.body) {
-      let detailMsg = 'Unable to connect to Nexa AI stream.';
-      try {
-        const errJson = await response.json();
-        detailMsg = errJson.detail?.message || errJson.detail || detailMsg;
-      } catch {
-        // Ignore JSON parse failure.
+      if (!response.ok || !response.body) {
+        let detailMsg = 'Unable to connect to Nexa AI stream.';
+        try {
+          const errJson = await response.json();
+          detailMsg = errJson.detail?.message || errJson.detail || detailMsg;
+        } catch {
+          // Ignore JSON parse failure.
+        }
+        const requestError = new Error(detailMsg);
+        requestError.retryable = response.status >= 500 || response.status === 429;
+        throw requestError;
       }
-      throw new Error(detailMsg);
-    }
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let receivedDone = false;
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
 
-      const frames = buffer.split('\n\n');
-      buffer = frames.pop() || '';
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() || '';
 
-      for (const frame of frames) {
+        for (const frame of frames) {
         if (!frame.trim()) continue;
         let eventType = 'message';
         const dataLines = [];
@@ -877,25 +913,45 @@ async function sendConversationTurn(activeChat) {
             scrollToBottom();
           }
         } else if (eventType === 'delta') {
+          receivedText = true;
           streamedText += payload.text || '';
           assistantUi.bubble.innerHTML = renderMarkdown(streamedText);
           scrollToBottom();
         } else if (eventType === 'done') {
+          receivedDone = true;
           streamedText = payload.answer || streamedText;
           finalStructured = payload.structured || null;
           finalUsage = payload.usage || null;
         } else if (eventType === 'error') {
-          throw new Error(payload.message || 'Streaming interrupted.');
+          const streamEventError = new Error(payload.message || 'Streaming interrupted.');
+          streamEventError.retryable = Boolean(payload.retryable);
+          throw streamEventError;
         }
       }
     }
-  } catch (error) {
-    if (error.name === 'AbortError') {
-      stoppedByUser = true;
-    } else {
-      streamError = error.message || 'Something went wrong. Please try again.';
+
+      if (!receivedDone && !receivedText) {
+        const disconnectedError = new Error('The Gemini stream was interrupted before a response arrived.');
+        disconnectedError.retryable = true;
+        throw disconnectedError;
+      }
+      break;
+    } catch (error) {
+      if (error.name === 'AbortError') {
+        stoppedByUser = true;
+        break;
+      }
+      shouldReconnect = Boolean(error.retryable) && !receivedText && attempt < STREAM_RECONNECT_ATTEMPTS;
+      if (!shouldReconnect) {
+        streamError = error.message || 'Something went wrong. Please try again.';
+        break;
+      }
+      assistantUi.bubble.textContent = `Reconnecting to Gemini… (${attempt + 1}/${STREAM_RECONNECT_ATTEMPTS})`;
+      await waitForStreamReconnect(attempt);
     }
-  } finally {
+  }
+
+  {
     state.abortController = null;
     assistantUi.bubble.classList.remove('typing');
     setStreamingUI(false);
@@ -1076,8 +1132,8 @@ el.loginForm.addEventListener('submit', async (e) => {
         password: el.loginPassword.value,
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || 'Unable to sign in.');
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(getApiErrorMessage(data, 'Unable to sign in.'));
     state.authUser = data.user;
     state.profile = {
       name: data.user.name || '',
@@ -1087,8 +1143,7 @@ el.loginForm.addEventListener('submit', async (e) => {
     };
     el.loginPassword.value = '';
     applyProfileUI();
-    renderConversation();
-    saveState();
+    openFreshAuthenticatedChat();
     showView('chat');
   } catch (err) {
     el.authError.textContent = err.message || 'Sign in failed.';
@@ -1115,8 +1170,8 @@ el.signupForm.addEventListener('submit', async (e) => {
         city: el.signupCity.value.trim(),
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || 'Unable to create account.');
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(getApiErrorMessage(data, 'Unable to create account.'));
     state.authUser = data.user;
     state.profile = {
       name: data.user.name || '',
@@ -1126,8 +1181,7 @@ el.signupForm.addEventListener('submit', async (e) => {
     };
     el.signupPassword.value = '';
     applyProfileUI();
-    renderConversation();
-    saveState();
+    openFreshAuthenticatedChat();
     showView('chat');
   } catch (err) {
     el.authError.textContent = err.message || 'Sign up failed.';
