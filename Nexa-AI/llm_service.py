@@ -24,6 +24,8 @@ load_dotenv(Path(__file__).resolve().parent / ".env")
 load_dotenv()
 
 DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "32768"))
+DEFAULT_OUTPUT_TOKENS = min(8192, MAX_OUTPUT_TOKENS)
 DEFAULT_SYSTEM_INSTRUCTION = (
     "You are Nexa AI, a helpful and friendly real-time AI assistant. "
     "Give clear, accurate, and up-to-date answers."
@@ -110,7 +112,7 @@ class ChatRequest(BaseModel):
     model: str = Field(default=DEFAULT_MODEL, min_length=1, max_length=120)
     temperature: float = Field(default=0.7, ge=0.0, le=1.0)
     top_p: float = Field(default=0.95, ge=0.1, le=1.0)
-    max_tokens: int = Field(default=1024, ge=128, le=4096)
+    max_tokens: int = Field(default=DEFAULT_OUTPUT_TOKENS, ge=128, le=MAX_OUTPUT_TOKENS)
     history_window: int = Field(default=20, ge=2, le=40)
     response_mode: Literal["conversational", "structured"] = "conversational"
     enable_live_tools: bool = True

@@ -172,9 +172,9 @@ with st.sidebar:
     max_tokens = st.slider(
         "Maximum response tokens",
         min_value=128,
-        max_value=4096,
-        value=1024,
-        step=128,
+        max_value=32_768,
+        value=8_192,
+        step=512,
         key="max_tokens_slider",
     )
 
