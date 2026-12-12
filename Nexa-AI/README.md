@@ -2,6 +2,8 @@
 
 Nexa AI is a real-time AI chat assistant powered by the Google Gemini API. It keeps `GEMINI_API_KEY` safely on the server while providing both a responsive **FastAPI + SSE web interface** (ready for live Render deployment) and a **Streamlit interface**.
 
+> **Vercel deployment:** Vercel Functions have a read-only project filesystem. Nexa AI automatically uses `/tmp/nexa_users.db` there so chat and sign-up requests work. `/tmp` is temporary, so configure a managed Postgres database before relying on user accounts in production.
+
 ## Features
 
 - **Real-time streaming responses** via Server-Sent Events (`POST /api/chat/stream`) and `st.write_stream`, with mid-stream stop support

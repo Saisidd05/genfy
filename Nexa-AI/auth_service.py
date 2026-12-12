@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,16 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = Path(os.getenv("AUTH_DB_PATH", str(BASE_DIR / "nexa_users.db")))
+
+
+def _default_db_path() -> str:
+    """Use Vercel's only writable directory when no managed database is configured."""
+    if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
+        return str(Path(tempfile.gettempdir()) / "nexa_users.db")
+    return str(BASE_DIR / "nexa_users.db")
+
+
+DB_PATH = Path(os.getenv("AUTH_DB_PATH", _default_db_path()))
 AUTH_SECRET = (os.getenv("AUTH_SECRET") or os.getenv("GEMINI_API_KEY") or "nexa-ai-dev-secret").encode("utf-8")
 SESSION_COOKIE_NAME = "nexa_session"
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
